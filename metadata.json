@@ -1,0 +1,6 @@
+{
+  "name": "Kitten Chase",
+  "description": "A cozy, playful browser game where adorable kittens chase your yarn-ball cursor while leaving tiny paw prints behind.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
