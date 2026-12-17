@@ -1,10 +1,19 @@
-export type GameState = 'TITLE_MENU' | 'PLAYING' | 'GAME_OVER';
+export type GameState = 'TITLE_MENU' | 'PLAYING' | 'ESCAPING' | 'GAME_OVER';
 
 export type ToyType = 'yarn' | 'feather';
 
 export interface HallOfFameEntry {
   id: string;
   name: string;
+  time: number;
+  kittens: number;
+  updatedAtMs?: number;
+}
+
+export interface MonthlyWinner {
+  monthKey: string;
+  monthLabel: string;
+  winnerName: string;
   time: number;
   kittens: number;
 }
@@ -45,6 +54,16 @@ export interface Kitten {
   nextPawSide: 1 | -1;
   spawnAge: number;
   meowBubbleTimer: number;
+  bubbleText?: string;
+  cucumberSpookCooldown?: number;
+}
+
+export interface Cucumber {
+  x: number;
+  y: number;
+  angle: number;
+  radius: number;
+  avoidRadius: number;
 }
 
 export interface PawPrint {

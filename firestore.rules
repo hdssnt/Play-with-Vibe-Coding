@@ -1,0 +1,77 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isValidMonthKey(key) {
+      return key is string && key.matches('^[0-9]{4}-(0[1-9]|1[0-2])$');
+    }
+
+    function isValidScoreEntry(entry) {
+      return entry is map
+        && entry.keys().hasAll(['name', 'time', 'kittens', 'updatedAt'])
+        && entry.keys().hasOnly(['name', 'time', 'kittens', 'updatedAt'])
+        && entry.name is string
+        && entry.name.size() >= 1
+        && entry.name.size() <= 24
+        && entry.time is number
+        && entry.time > 0
+        && entry.time <= 86400
+        && entry.kittens is int
+        && entry.kittens >= 1
+        && entry.kittens <= 1000
+        && entry.updatedAt is timestamp;
+    }
+
+    function isValidMonthlyLeaderboard(data, monthKey) {
+      return data.keys().hasAll(['monthKey', 'top3'])
+        && data.keys().hasOnly(['monthKey', 'top3'])
+        && data.monthKey == monthKey
+        && data.top3 is list
+        && data.top3.size() >= 1
+        && data.top3.size() <= 3
+        && isValidScoreEntry(data.top3[0])
+        && (data.top3.size() < 2 || (isValidScoreEntry(data.top3[1]) && data.top3[0].time >= data.top3[1].time))
+        && (data.top3.size() < 3 || (isValidScoreEntry(data.top3[2]) && data.top3[1].time >= data.top3[2].time));
+    }
+
+    function isValidMonthlyWinner(data, monthKey) {
+      return data.keys().hasAll(['monthKey', 'monthLabel', 'winnerName', 'time', 'kittens'])
+        && data.keys().hasOnly(['monthKey', 'monthLabel', 'winnerName', 'time', 'kittens'])
+        && data.monthKey == monthKey
+        && data.monthLabel is string
+        && data.monthLabel.size() >= 6
+        && data.monthLabel.size() <= 30
+        && data.winnerName is string
+        && data.winnerName.size() >= 1
+        && data.winnerName.size() <= 24
+        && data.time is number
+        && data.time > 0
+        && data.time <= 86400
+        && data.kittens is int
+        && data.kittens >= 1
+        && data.kittens <= 1000
+        && exists(/databases/$(database)/documents/monthly_leaderboards/$(monthKey))
+        && get(/databases/$(database)/documents/monthly_leaderboards/$(monthKey)).data.top3.size() > 0
+        && get(/databases/$(database)/documents/monthly_leaderboards/$(monthKey)).data.top3[0].name == data.winnerName
+        && get(/databases/$(database)/documents/monthly_leaderboards/$(monthKey)).data.top3[0].time == data.time
+        && get(/databases/$(database)/documents/monthly_leaderboards/$(monthKey)).data.top3[0].kittens == data.kittens;
+    }
+
+    match /monthly_leaderboards/{monthKey} {
+      allow read: if true;
+      allow create, update: if isValidMonthKey(monthKey)
+        && isValidMonthlyLeaderboard(request.resource.data, monthKey);
+      allow delete: if false;
+    }
+
+    match /monthly_winners/{monthKey} {
+      allow read: if true;
+      allow create: if isValidMonthKey(monthKey)
+        && isValidMonthlyWinner(request.resource.data, monthKey);
+      allow update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

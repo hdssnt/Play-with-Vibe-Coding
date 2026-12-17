@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { RotateCcw, Volume2, VolumeX, Play, Trophy } from 'lucide-react';
+import { RotateCcw, Volume2, VolumeX, Play, Trophy, Award, X } from 'lucide-react';
 import {
+  drawCucumber,
   drawCursorToy,
   drawKitten,
   drawPawPrints,
@@ -9,21 +10,31 @@ import {
 } from './game/renderer';
 import { soundEngine } from './game/sound';
 import {
+  Cucumber,
   GameState,
   HallOfFameEntry,
   KITTEN_BREEDS,
   Kitten,
   KittenBreed,
+  MonthlyWinner,
   PawPrint,
   Point,
   SparkleParticle,
   ToyType,
 } from './game/types';
+import {
+  archivePreviousMonthWinnerIfNeeded,
+  fetchPastChampions,
+  formatMonthLabel,
+  getCurrentMonthKey,
+  loadLocalMonthlyTop3,
+  qualifiesForTop3,
+  submitMonthlyScore,
+  subscribeToMonthlyLeaderboard,
+} from './services/leaderboard';
 
 const BEST_TIME_STORAGE_KEY = 'kitten_chase_best_time_v1';
-const HALL_OF_FAME_STORAGE_KEY = 'kitten_chase_hall_of_fame_v1';
 const LAST_PLAYER_NAME_STORAGE_KEY = 'kitten_chase_last_player_name_v1';
-const MAX_HALL_OF_FAME = 3;
 const SPAWN_INTERVAL_SECONDS = 4.0;
 
 function loadBestTime(): number {
@@ -40,40 +51,6 @@ function loadBestTime(): number {
 function saveBestTime(seconds: number): void {
   try {
     window.localStorage.setItem(BEST_TIME_STORAGE_KEY, seconds.toFixed(2));
-  } catch {
-    // Ignore storage quota / privacy mode errors
-  }
-}
-
-function loadHallOfFame(): HallOfFameEntry[] {
-  try {
-    const raw = window.localStorage.getItem(HALL_OF_FAME_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item): item is HallOfFameEntry =>
-          item &&
-          typeof item.id === 'string' &&
-          typeof item.name === 'string' &&
-          typeof item.time === 'number' &&
-          Number.isFinite(item.time) &&
-          item.time > 0
-      )
-      .sort((a, b) => b.time - a.time)
-      .slice(0, MAX_HALL_OF_FAME);
-  } catch {
-    return [];
-  }
-}
-
-function saveHallOfFame(entries: HallOfFameEntry[]): void {
-  try {
-    window.localStorage.setItem(
-      HALL_OF_FAME_STORAGE_KEY,
-      JSON.stringify(entries.slice(0, MAX_HALL_OF_FAME))
-    );
   } catch {
     // Ignore storage quota / privacy mode errors
   }
@@ -173,24 +150,141 @@ function normalizeAngle(angle: number): number {
   return a;
 }
 
+function createRandomCucumber(width: number, height: number, target: Point): Cucumber {
+  const padX = Math.min(115, Math.max(60, width * 0.14));
+  const padY = Math.min(100, Math.max(55, height * 0.14));
+  const minX = padX;
+  const maxX = Math.max(minX + 10, width - padX);
+  const minY = padY;
+  const maxY = Math.max(minY + 10, height - padY);
+
+  let bestX = width * 0.5;
+  let bestY = height * 0.5;
+  let bestDist = -1;
+
+  for (let i = 0; i < 12; i++) {
+    const cx = minX + Math.random() * (maxX - minX);
+    const cy = minY + Math.random() * (maxY - minY);
+    const dist = Math.hypot(cx - target.x, cy - target.y);
+    if (dist >= 120) {
+      bestX = cx;
+      bestY = cy;
+      break;
+    }
+    if (dist > bestDist) {
+      bestDist = dist;
+      bestX = cx;
+      bestY = cy;
+    }
+  }
+
+  return {
+    x: bestX,
+    y: bestY,
+    angle: (Math.random() - 0.5) * Math.PI * 0.9,
+    radius: 26,
+    avoidRadius: 96,
+  };
+}
+
+function applyCucumberAvoidance(
+  k: Kitten,
+  cucumber: Cucumber | null,
+  chaseTarget: Point,
+  moveX: number,
+  moveY: number,
+  effectiveSpeed: number,
+  dt: number
+): { moveX: number; moveY: number } {
+  if (!cucumber) return { moveX, moveY };
+  if (k.cucumberSpookCooldown && k.cucumberSpookCooldown > 0) {
+    k.cucumberSpookCooldown = Math.max(0, k.cucumberSpookCooldown - dt);
+  }
+
+  const dx = k.x - cucumber.x;
+  const dy = k.y - cucumber.y;
+  const dist = Math.hypot(dx, dy);
+
+  if (dist >= cucumber.avoidRadius) {
+    return { moveX, moveY };
+  }
+
+  const nx = dist > 0.001 ? dx / dist : 1;
+  const ny = dist > 0.001 ? dy / dist : 0;
+  const tx = -ny;
+  const ty = nx;
+
+  // Choose tangent side around cucumber that heads toward the kitten's target
+  const toTargetX = chaseTarget.x - k.x;
+  const toTargetY = chaseTarget.y - k.y;
+  const tangentDot = toTargetX * tx + toTargetY * ty;
+  const sideSign = Math.abs(tangentDot) > 1 ? (tangentDot >= 0 ? 1 : -1) : k.id % 2 === 0 ? 1 : -1;
+
+  const proximity = (cucumber.avoidRadius - dist) / cucumber.avoidRadius;
+  const radialPush = effectiveSpeed * proximity * 2.25;
+  const tangentPush = effectiveSpeed * proximity * 1.55 * sideSign;
+
+  const nextX = moveX + nx * radialPush + tx * tangentPush;
+  const nextY = moveY + ny * radialPush + ty * tangentPush;
+
+  // Visually turn kitten away as it swerves past the cucumber
+  const steerAngle = Math.atan2(nextY, nextX);
+  const diff = normalizeAngle(steerAngle - k.angle);
+  k.angle += Math.sign(diff) * Math.min(Math.abs(diff), 8.5 * dt);
+
+  if (dist < 64 && (k.cucumberSpookCooldown ?? 0) <= 0 && k.meowBubbleTimer <= 0) {
+    k.bubbleText = 'eep!';
+    k.meowBubbleTimer = 0.75;
+    k.cucumberSpookCooldown = 3.0;
+  }
+
+  return { moveX: nextX, moveY: nextY };
+}
+
+function enforceCucumberKeepOut(k: Kitten, cucumber: Cucumber | null) {
+  if (!cucumber) return;
+  const dx = k.x - cucumber.x;
+  const dy = k.y - cucumber.y;
+  const dist = Math.hypot(dx, dy);
+  const minDist = cucumber.radius + k.radius;
+  if (dist < minDist) {
+    const nx = dist > 0.001 ? dx / dist : 1;
+    const ny = dist > 0.001 ? dy / dist : 0;
+    k.x = cucumber.x + nx * minDist;
+    k.y = cucumber.y + ny * minDist;
+  }
+}
+
 export default function App() {
   const [gameState, setGameState] = useState<GameState>('TITLE_MENU');
   const [toyType, setToyType] = useState<ToyType>('yarn');
   const [muted, setMuted] = useState(false);
 
+  const [currentMonthKey] = useState<string>(() => getCurrentMonthKey());
+  const currentMonthLabel = formatMonthLabel(currentMonthKey);
+
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [kittensCount, setKittensCount] = useState(0);
-  const [hallOfFame, setHallOfFame] = useState<HallOfFameEntry[]>(() => loadHallOfFame());
+  const [hallOfFame, setHallOfFame] = useState<HallOfFameEntry[]>(() =>
+    loadLocalMonthlyTop3(getCurrentMonthKey())
+  );
   const [bestTime, setBestTime] = useState<number>(() => {
     const storedBest = loadBestTime();
-    const hofTop = loadHallOfFame()[0]?.time ?? 0;
+    const hofTop = loadLocalMonthlyTop3(getCurrentMonthKey())[0]?.time ?? 0;
     return Math.max(storedBest, hofTop);
   });
   const [isNewRecord, setIsNewRecord] = useState(false);
   const [qualifiesForHallOfFame, setQualifiesForHallOfFame] = useState(false);
   const [savedEntryId, setSavedEntryId] = useState<string | null>(null);
+  const [isSubmittingScore, setIsSubmittingScore] = useState(false);
+  const [scoreSubmitNotice, setScoreSubmitNotice] = useState<string | null>(null);
+  const [isOfflineFallback, setIsOfflineFallback] = useState(false);
   const [playerName, setPlayerName] = useState<string>(() => loadLastPlayerName());
   const [caughtBy, setCaughtBy] = useState<KittenBreed | null>(null);
+
+  const [showPastChampions, setShowPastChampions] = useState(false);
+  const [pastChampions, setPastChampions] = useState<MonthlyWinner[]>([]);
+  const [loadingChampions, setLoadingChampions] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -214,6 +308,12 @@ export default function App() {
     bestTime: number;
     hallOfFame: HallOfFameEntry[];
     ambientTime: number;
+    thiefKittenId: number | null;
+    escapeExit: Point;
+    escapeElapsed: number;
+    thiefExitedElapsed: number;
+    escapeChirpPlayed: boolean;
+    cucumber: Cucumber | null;
   }>({
     mode: 'TITLE_MENU',
     toyType: 'yarn',
@@ -229,14 +329,59 @@ export default function App() {
     elapsed: 0,
     spawnTimer: 0,
     nextKittenId: 1,
-    bestTime: Math.max(loadBestTime(), loadHallOfFame()[0]?.time ?? 0),
-    hallOfFame: loadHallOfFame(),
+    bestTime: Math.max(
+      loadBestTime(),
+      loadLocalMonthlyTop3(getCurrentMonthKey())[0]?.time ?? 0
+    ),
+    hallOfFame: loadLocalMonthlyTop3(getCurrentMonthKey()),
     ambientTime: 0,
+    thiefKittenId: null,
+    escapeExit: { x: 1050, y: 300 },
+    escapeElapsed: 0,
+    thiefExitedElapsed: 0,
+    escapeChirpPlayed: false,
+    cucumber: null,
   });
 
   useEffect(() => {
     stateRef.current.toyType = toyType;
   }, [toyType]);
+
+  // Subscribe to active monthly Top 3 in Firestore and archive previous month if needed
+  useEffect(() => {
+    void archivePreviousMonthWinnerIfNeeded(currentMonthKey);
+
+    const unsubscribe = subscribeToMonthlyLeaderboard(
+      currentMonthKey,
+      (entries, offline) => {
+        stateRef.current.hallOfFame = entries;
+        setHallOfFame(entries);
+        setIsOfflineFallback(offline);
+
+        const topTime = entries[0]?.time ?? 0;
+        if (topTime > stateRef.current.bestTime) {
+          stateRef.current.bestTime = topTime;
+          saveBestTime(topTime);
+          setBestTime(topTime);
+        }
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [currentMonthKey]);
+
+  const openPastChampions = useCallback(async () => {
+    setShowPastChampions(true);
+    setLoadingChampions(true);
+    const { winners, usedLocalFallback } = await fetchPastChampions();
+    setPastChampions(winners);
+    if (usedLocalFallback) {
+      setIsOfflineFallback(true);
+    }
+    setLoadingChampions(false);
+  }, []);
 
   const toggleMute = useCallback(() => {
     setMuted((prev) => {
@@ -302,6 +447,11 @@ export default function App() {
     s.elapsed = 0;
     s.spawnTimer = 0;
     s.nextKittenId = 1;
+    s.thiefKittenId = null;
+    s.escapeElapsed = 0;
+    s.thiefExitedElapsed = 0;
+    s.escapeChirpPlayed = false;
+    s.cucumber = createRandomCucumber(s.width, s.height, s.target);
     s.mode = 'PLAYING';
 
     // Spawn the very first kitten at the edge
@@ -320,43 +470,62 @@ export default function App() {
     setIsNewRecord(false);
     setQualifiesForHallOfFame(false);
     setSavedEntryId(null);
+    setIsSubmittingScore(false);
+    setScoreSubmitNotice(null);
     setCaughtBy(null);
+    setShowPastChampions(false);
     setGameState('PLAYING');
   }, []);
 
   const handleSaveHallOfFame = useCallback(
-    (e: React.FormEvent<HTMLFormElement>) => {
+    async (e: React.FormEvent<HTMLFormElement>) => {
       e.preventDefault();
-      if (!qualifiesForHallOfFame || savedEntryId) return;
+      if (!qualifiesForHallOfFame || savedEntryId || isSubmittingScore) return;
 
-      const trimmedName = playerName.trim() || 'Anonymous';
+      const trimmedName = (playerName.trim() || 'Anonymous').slice(0, 24);
       saveLastPlayerName(trimmedName);
       setPlayerName(trimmedName);
+      setIsSubmittingScore(true);
+      setScoreSubmitNotice(null);
 
-      const newEntry: HallOfFameEntry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: trimmedName,
-        time: Number(elapsedSeconds.toFixed(2)),
-        kittens: kittensCount,
-      };
+      const result = await submitMonthlyScore(
+        currentMonthKey,
+        trimmedName,
+        elapsedSeconds,
+        kittensCount
+      );
 
-      const updated = [...stateRef.current.hallOfFame, newEntry]
-        .sort((a, b) => b.time - a.time)
-        .slice(0, MAX_HALL_OF_FAME);
+      stateRef.current.hallOfFame = result.entries;
+      setHallOfFame(result.entries);
+      setIsOfflineFallback(result.usedLocalFallback);
+      setIsSubmittingScore(false);
 
-      stateRef.current.hallOfFame = updated;
-      saveHallOfFame(updated);
-      setHallOfFame(updated);
-      setSavedEntryId(newEntry.id);
+      if (result.saved) {
+        setSavedEntryId(result.savedEntryId || 'saved');
+        if (result.usedLocalFallback) {
+          setScoreSubmitNotice('Saved locally (offline mode).');
+        }
+      } else {
+        setQualifiesForHallOfFame(false);
+        setScoreSubmitNotice('Another player just set a higher Top 3 time!');
+      }
 
-      const topTime = updated[0]?.time ?? 0;
+      const topTime = result.entries[0]?.time ?? 0;
       if (topTime > stateRef.current.bestTime) {
         stateRef.current.bestTime = topTime;
         saveBestTime(topTime);
         setBestTime(topTime);
       }
     },
-    [elapsedSeconds, kittensCount, playerName, qualifiesForHallOfFame, savedEntryId]
+    [
+      currentMonthKey,
+      elapsedSeconds,
+      isSubmittingScore,
+      kittensCount,
+      playerName,
+      qualifiesForHallOfFame,
+      savedEntryId,
+    ]
   );
 
   // Initialize ambient preview kittens for title screen
@@ -417,9 +586,17 @@ export default function App() {
     }
   }, [gameState, qualifiesForHallOfFame, savedEntryId]);
 
-  // Keyboard shortcut for quick start / replay (disabled while typing name)
+  // Keyboard shortcut for quick start / replay / modal escape (disabled while typing)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && showPastChampions) {
+        e.preventDefault();
+        setShowPastChampions(false);
+        return;
+      }
+
+      if (showPastChampions) return;
+
       const targetEl = e.target as HTMLElement | null;
       const isTyping =
         targetEl?.tagName === 'INPUT' ||
@@ -442,7 +619,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [startGame, toggleMute, qualifiesForHallOfFame, savedEntryId]);
+  }, [startGame, toggleMute, qualifiesForHallOfFame, savedEntryId, showPastChampions]);
 
   // Resize observer for crisp HiDPI canvas sizing
   useEffect(() => {
@@ -573,6 +750,22 @@ export default function App() {
           setKittensCount(s.kittens.length);
         }
 
+        // Keep cursor toy rolling smoothly around the cucumber rather than sitting inside it
+        if (s.cucumber) {
+          const cdx = s.target.x - s.cucumber.x;
+          const cdy = s.target.y - s.cucumber.y;
+          const cdist = Math.hypot(cdx, cdy);
+          const toyMinDist = s.cucumber.radius + 6;
+          if (cdist < toyMinDist) {
+            const cnx = cdist > 0.001 ? cdx / cdist : 1;
+            const cny = cdist > 0.001 ? cdy / cdist : 0;
+            s.target = {
+              x: s.cucumber.x + cnx * toyMinDist,
+              y: s.cucumber.y + cny * toyMinDist,
+            };
+          }
+        }
+
         // Update cursor yarn rotation and trailing thread
         const moveDist = Math.hypot(
           s.target.x - s.prevTarget.x,
@@ -637,10 +830,24 @@ export default function App() {
             }
           }
 
+          // Kittens avoid the green cucumber
+          const avoided = applyCucumberAvoidance(
+            k,
+            s.cucumber,
+            s.target,
+            moveX,
+            moveY,
+            effectiveSpeed,
+            dt
+          );
+          moveX = avoided.moveX;
+          moveY = avoided.moveY;
+
           const stepX = moveX * dt;
           const stepY = moveY * dt;
           k.x += stepX;
           k.y += stepY;
+          enforceCucumberKeepOut(k, s.cucumber);
 
           const stepDist = Math.hypot(stepX, stepY);
           k.runPhase += dt * (8.5 + effectiveSpeed * 0.025);
@@ -676,7 +883,6 @@ export default function App() {
         }
 
         if (caughtByKitten) {
-          s.mode = 'GAME_OVER';
           soundEngine.playCatchMeow();
           spawnCatchSparkles(s.target.x, s.target.y);
 
@@ -685,13 +891,13 @@ export default function App() {
           setCaughtBy(caughtByKitten.breed);
 
           const hof = s.hallOfFame;
-          const madeTopThree =
-            finalTime > 0 &&
-            (hof.length < MAX_HALL_OF_FAME || finalTime > hof[hof.length - 1].time);
+          const madeTopThree = qualifiesForTop3(finalTime, hof);
           setQualifiesForHallOfFame(madeTopThree);
           setSavedEntryId(null);
+          setScoreSubmitNotice(null);
 
-          if (finalTime > s.bestTime) {
+          const monthlyTop = hof[0]?.time ?? 0;
+          if (finalTime > Math.max(s.bestTime, monthlyTop)) {
             s.bestTime = finalTime;
             saveBestTime(finalTime);
             setBestTime(finalTime);
@@ -699,13 +905,255 @@ export default function App() {
           } else {
             setIsNewRecord(false);
           }
-          setGameState('GAME_OVER');
+
+          // Pick a dramatic off-screen exit point so the runaway chase is clearly visible
+          const margin = 95;
+          const clamp = (val: number, min: number, max: number) =>
+            Math.max(min, Math.min(max, val));
+          const exitCandidates: Point[] = [
+            {
+              x: -margin,
+              y: clamp(caughtByKitten.y + (Math.random() - 0.5) * 180, 60, s.height - 60),
+            },
+            {
+              x: s.width + margin,
+              y: clamp(caughtByKitten.y + (Math.random() - 0.5) * 180, 60, s.height - 60),
+            },
+            {
+              x: clamp(caughtByKitten.x + (Math.random() - 0.5) * 240, 70, s.width - 70),
+              y: -margin,
+            },
+            {
+              x: clamp(caughtByKitten.x + (Math.random() - 0.5) * 240, 70, s.width - 70),
+              y: s.height + margin,
+            },
+          ];
+          const minRunDist = Math.min(s.width, s.height) * 0.45;
+          const goodExits = exitCandidates
+            .filter(
+              (pt) => Math.hypot(pt.x - caughtByKitten.x, pt.y - caughtByKitten.y) >= minRunDist
+            )
+            .sort(
+              (a, b) =>
+                Math.hypot(a.x - caughtByKitten.x, a.y - caughtByKitten.y) -
+                Math.hypot(b.x - caughtByKitten.x, b.y - caughtByKitten.y)
+            );
+          const chosenExit =
+            goodExits.length > 0
+              ? goodExits[Math.floor(Math.random() * Math.min(2, goodExits.length))]
+              : exitCandidates[0];
+
+          s.thiefKittenId = caughtByKitten.id;
+          s.escapeExit = chosenExit;
+          s.escapeElapsed = 0;
+          s.thiefExitedElapsed = 0;
+          s.escapeChirpPlayed = false;
+
+          // Exclamation bubbles for the thief and frantic followers
+          caughtByKitten.bubbleText = 'mine!';
+          caughtByKitten.meowBubbleTimer = 1.15;
+          const followerBubbleWords = ['wait!', 'mew!', 'hey!'];
+          let followerIdx = 0;
+          for (const k of s.kittens) {
+            if (k.id !== caughtByKitten.id) {
+              if (followerIdx < 3) {
+                k.bubbleText = followerBubbleWords[followerIdx % followerBubbleWords.length];
+                k.meowBubbleTimer = 1.05;
+              }
+              followerIdx++;
+            }
+          }
+
+          s.mode = 'ESCAPING';
+          setGameState('ESCAPING');
         } else {
           hudSyncAccum += dt;
           if (hudSyncAccum >= 0.05) {
             hudSyncAccum = 0;
             setElapsedSeconds(s.elapsed);
           }
+        }
+      } else if (s.mode === 'ESCAPING') {
+        s.escapeElapsed += dt;
+
+        const thief = s.kittens.find((k) => k.id === s.thiefKittenId) || s.kittens[0];
+        if (!s.escapeChirpPlayed && s.escapeElapsed >= 0.35 && s.kittens.length > 1) {
+          s.escapeChirpPlayed = true;
+          const follower = s.kittens.find((k) => k.id !== thief?.id);
+          if (follower) {
+            soundEngine.playMeow(follower.breed.pitchScale * 1.12, 0.1);
+          }
+        }
+
+        if (thief) {
+          thief.spawnAge += dt;
+          if (thief.meowBubbleTimer > 0) {
+            thief.meowBubbleTimer = Math.max(0, thief.meowBubbleTimer - dt);
+          }
+
+          // Thief sprints toward the off-screen exit with a playful bob/zig-zag
+          const baseExitAngle = Math.atan2(
+            s.escapeExit.y - thief.y,
+            s.escapeExit.x - thief.x
+          );
+          const wobble = Math.sin(s.escapeElapsed * 7.5) * 0.16;
+          const desiredAngle = baseExitAngle + wobble;
+          const diff = normalizeAngle(desiredAngle - thief.angle);
+          thief.angle += Math.sign(diff) * Math.min(Math.abs(diff), 7.5 * dt);
+
+          const thiefSpeed = Math.max(310, thief.speed * 1.65);
+          const thiefAvoided = applyCucumberAvoidance(
+            thief,
+            s.cucumber,
+            s.escapeExit,
+            Math.cos(thief.angle) * thiefSpeed,
+            Math.sin(thief.angle) * thiefSpeed,
+            thiefSpeed,
+            dt
+          );
+          const stepX = thiefAvoided.moveX * dt;
+          const stepY = thiefAvoided.moveY * dt;
+          thief.x += stepX;
+          thief.y += stepY;
+          enforceCucumberKeepOut(thief, s.cucumber);
+          thief.runPhase += dt * 18;
+          thief.tailPhase += dt * 13;
+
+          // Position the stolen ball/toy right in front of the thief's mouth
+          const facingRight = Math.cos(thief.angle) >= 0;
+          const hop = Math.abs(Math.cos(thief.runPhase)) * 3.5;
+          const toyPos: Point = {
+            x: thief.x + (facingRight ? 20 : -20) * thief.scale,
+            y: thief.y + (-3 - hop) * thief.scale,
+          };
+          const moveDist = Math.hypot(
+            toyPos.x - s.prevTarget.x,
+            toyPos.y - s.prevTarget.y
+          );
+          s.toyRotation += moveDist * 0.055;
+          s.target = toyPos;
+          if (moveDist > 2) {
+            s.trail.push({ x: toyPos.x, y: toyPos.y });
+            if (s.trail.length > 20) {
+              s.trail.shift();
+            }
+          }
+          s.prevTarget = { ...toyPos };
+
+          // Drop rapid paw prints while inside the mat
+          if (thief.x > 4 && thief.x < s.width - 4 && thief.y > 4 && thief.y < s.height - 4) {
+            thief.pawDistanceAccum += Math.hypot(stepX, stepY);
+            if (thief.pawDistanceAccum >= 24) {
+              thief.pawDistanceAccum = 0;
+              const perpAngle = thief.angle + Math.PI / 2;
+              const sideOffset = 5.5 * thief.scale * thief.nextPawSide;
+              s.pawPrints.push({
+                x: thief.x - Math.cos(thief.angle) * 10 * thief.scale + Math.cos(perpAngle) * sideOffset,
+                y: thief.y - Math.sin(thief.angle) * 10 * thief.scale + Math.sin(perpAngle) * sideOffset,
+                angle: thief.angle,
+                age: 0,
+                maxAge: 2.5,
+                scale: thief.scale * 0.9,
+                color: 'rgba(154, 124, 102, 1)',
+              });
+              thief.nextPawSide = thief.nextPawSide === 1 ? -1 : 1;
+            }
+          }
+        }
+
+        // Frantic follower kittens chase after the thief & stolen toy
+        for (let i = 0; i < s.kittens.length; i++) {
+          const k = s.kittens[i];
+          if (thief && k.id === thief.id) continue;
+
+          k.spawnAge += dt;
+          if (k.meowBubbleTimer > 0) {
+            k.meowBubbleTimer = Math.max(0, k.meowBubbleTimer - dt);
+          }
+
+          const chaseTarget = thief ? s.target : s.escapeExit;
+          const desiredAngle = Math.atan2(chaseTarget.y - k.y, chaseTarget.x - k.x);
+          const angleDiff = normalizeAngle(desiredAngle - k.angle);
+          const franticTurn = 9.0 * dt;
+          k.angle += Math.sign(angleDiff) * Math.min(Math.abs(angleDiff), franticTurn);
+
+          // Slightly faster than normal + jittery urgency so they scramble behind
+          const franticSpeed = Math.max(285, k.speed * 1.55) + (i % 3) * 14;
+          let moveX = Math.cos(k.angle) * franticSpeed;
+          let moveY = Math.sin(k.angle) * franticSpeed;
+
+          // Keep a lively swarm separation so they don't collapse into one dot
+          for (let j = 0; j < s.kittens.length; j++) {
+            if (i === j) continue;
+            const other = s.kittens[j];
+            const dx = k.x - other.x;
+            const dy = k.y - other.y;
+            const dist = Math.hypot(dx, dy);
+            const minSep = 30;
+            if (dist > 0.01 && dist < minSep) {
+              const push = ((minSep - dist) / minSep) * 140;
+              moveX += (dx / dist) * push;
+              moveY += (dy / dist) * push;
+            }
+          }
+
+          const followerAvoided = applyCucumberAvoidance(
+            k,
+            s.cucumber,
+            chaseTarget,
+            moveX,
+            moveY,
+            franticSpeed,
+            dt
+          );
+          moveX = followerAvoided.moveX;
+          moveY = followerAvoided.moveY;
+
+          const stepX = moveX * dt;
+          const stepY = moveY * dt;
+          k.x += stepX;
+          k.y += stepY;
+          enforceCucumberKeepOut(k, s.cucumber);
+          k.runPhase += dt * 19;
+          k.tailPhase += dt * 14;
+
+          if (k.x > 4 && k.x < s.width - 4 && k.y > 4 && k.y < s.height - 4) {
+            k.pawDistanceAccum += Math.hypot(stepX, stepY);
+            if (k.pawDistanceAccum >= 24) {
+              k.pawDistanceAccum = 0;
+              const perpAngle = k.angle + Math.PI / 2;
+              const sideOffset = 5.5 * k.scale * k.nextPawSide;
+              s.pawPrints.push({
+                x: k.x - Math.cos(k.angle) * 10 * k.scale + Math.cos(perpAngle) * sideOffset,
+                y: k.y - Math.sin(k.angle) * 10 * k.scale + Math.sin(perpAngle) * sideOffset,
+                angle: k.angle,
+                age: 0,
+                maxAge: 2.5,
+                scale: k.scale * 0.9,
+                color: 'rgba(154, 124, 102, 1)',
+              });
+              k.nextPawSide = k.nextPawSide === 1 ? -1 : 1;
+            }
+          }
+        }
+
+        // Check if thief & pack have exited the screen area
+        const isOffScreen = (k: Kitten, pad = 55) =>
+          k.x < -pad || k.x > s.width + pad || k.y < -pad || k.y > s.height + pad;
+
+        const thiefExited = !thief || isOffScreen(thief, 55);
+        if (thiefExited) {
+          s.thiefExitedElapsed += dt;
+        }
+        const allExited = s.kittens.every((k) => isOffScreen(k, 50));
+
+        if (
+          allExited ||
+          (thiefExited && s.thiefExitedElapsed >= 0.75) ||
+          s.escapeElapsed >= 3.8
+        ) {
+          s.mode = 'GAME_OVER';
+          setGameState('GAME_OVER');
         }
       }
 
@@ -716,7 +1164,11 @@ export default function App() {
         drawPlayMatBackground(ctx, s.width, s.height);
         drawPawPrints(ctx, s.pawPrints);
 
-        if (s.mode === 'PLAYING' || s.mode === 'GAME_OVER') {
+        if (s.cucumber && s.mode !== 'TITLE_MENU') {
+          drawCucumber(ctx, s.cucumber);
+        }
+
+        if (s.mode === 'PLAYING') {
           drawCursorToy(
             ctx,
             s.target,
@@ -730,7 +1182,22 @@ export default function App() {
         // Depth-sort kittens by Y so lower kittens naturally overlap upper ones
         const sortedKittens = [...s.kittens].sort((a, b) => a.y - b.y);
         for (const kitten of sortedKittens) {
-          drawKitten(ctx, kitten, s.target, s.mode === 'GAME_OVER');
+          const isHappy =
+            s.mode === 'GAME_OVER' ||
+            (s.mode === 'ESCAPING' && kitten.id === s.thiefKittenId);
+          drawKitten(ctx, kitten, s.target, isHappy);
+        }
+
+        // Draw stolen toy in front of the thief kitten during ESCAPING
+        if (s.mode === 'ESCAPING') {
+          drawCursorToy(
+            ctx,
+            s.target,
+            s.trail,
+            s.toyType,
+            s.toyRotation,
+            s.ambientTime
+          );
         }
 
         drawSparkles(ctx, s.sparkles);
@@ -898,19 +1365,30 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Top 3 Hall of Fame */}
+              {/* Monthly Top 3 Hall of Fame */}
               <div className="mt-6 border-t border-[#ECE3D3] pt-4 text-left">
-                <div className="mb-2.5 flex items-center justify-between">
+                <div className="mb-2.5 flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6B5B4E]">
                     <Trophy className="h-3.5 w-3.5 text-[#D9822B]" />
                     <span>Hall of Fame</span>
+                    <span aria-hidden="true" className="text-[#D2C5B0]">
+                      ·
+                    </span>
+                    <span className="font-medium text-[#8C7A6B]">{currentMonthLabel}</span>
                   </span>
-                  <span className="text-xs text-[#8C7A6B]">Top 3 Records</span>
+                  <button
+                    type="button"
+                    onClick={() => void openPastChampions()}
+                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[#E2D6C1] bg-[#FAF6EE] px-2.5 py-1 text-xs font-semibold text-[#5C4D42] transition-colors duration-150 hover:bg-[#F2E9D8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D95D39] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Award className="h-3.5 w-3.5 text-[#D9822B]" />
+                    <span>Past Champions</span>
+                  </button>
                 </div>
 
                 {hallOfFame.length === 0 ? (
                   <p className="py-2 text-center text-xs text-[#8C7A6B]">
-                    No records yet. Be the first to set a record!
+                    No {currentMonthLabel} records yet. Be the first!
                   </p>
                 ) : (
                   <ol className="divide-y divide-[#F1E9DA]">
@@ -955,6 +1433,12 @@ export default function App() {
                     })}
                   </ol>
                 )}
+
+                {isOfflineFallback && (
+                  <p className="mt-1.5 text-center text-[11px] text-[#8C7A6B]">
+                    Showing local records while offline
+                  </p>
+                )}
               </div>
 
               <div className="mt-5">
@@ -965,6 +1449,92 @@ export default function App() {
                 >
                   <Play className="h-4 w-4 fill-current" />
                   <span>Start Game</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Past Champions Modal */}
+        {showPastChampions && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="past-champions-title"
+            onClick={() => setShowPastChampions(false)}
+            className="absolute inset-0 z-20 flex items-center justify-center bg-[#2D241E]/25 p-4 backdrop-blur-[2px]"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="max-h-[calc(100dvh-5rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-[#E7DEC8] bg-[#FFFDF9] p-6 shadow-[0_24px_60px_rgba(72,52,38,0.18)]"
+            >
+              <div className="flex items-center justify-between gap-3 border-b border-[#ECE3D3] pb-3.5">
+                <div className="flex items-center gap-2">
+                  <Award className="h-5 w-5 text-[#D9822B]" />
+                  <h2
+                    id="past-champions-title"
+                    className="font-display text-xl font-bold text-[#2D241E]"
+                  >
+                    Past Champions
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPastChampions(false)}
+                  aria-label="Close Past Champions"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#6B5B4E] transition-colors hover:bg-[#FAF6EE] hover:text-[#2D241E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D95D39] cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="mt-4">
+                {loadingChampions ? (
+                  <p className="py-8 text-center text-sm text-[#8C7A6B]">
+                    Loading past monthly champions...
+                  </p>
+                ) : pastChampions.length === 0 ? (
+                  <p className="py-8 text-center text-sm text-[#8C7A6B]">
+                    No past monthly champions archived yet. Top scorers are archived at the start
+                    of each new month!
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-[#F1E9DA]">
+                    {pastChampions.map((winner) => (
+                      <li
+                        key={winner.monthKey}
+                        className="flex items-center justify-between gap-3 py-2.5 text-sm"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-[#8C7A6B]">
+                            {winner.monthLabel}
+                          </div>
+                          <div className="truncate font-semibold text-[#2D241E]">
+                            {winner.winnerName}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-baseline gap-2 text-xs text-[#8C7A6B]">
+                          <span>
+                            {winner.kittens} {winner.kittens === 1 ? 'kitten' : 'kittens'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono text-base font-semibold tabular-nums text-[#D95D39]">
+                            {formatTime(winner.time)}
+                          </span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="mt-5">
+                <button
+                  type="button"
+                  onClick={() => setShowPastChampions(false)}
+                  className="inline-flex min-h-[42px] w-full items-center justify-center rounded-xl border border-[#E2D6C1] bg-[#FAF6EE] px-5 py-2 text-sm font-semibold text-[#4A3D34] transition-colors hover:bg-[#F2E9D8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D95D39] whitespace-nowrap cursor-pointer"
+                >
+                  Close
                 </button>
               </div>
             </div>
@@ -1020,7 +1590,7 @@ export default function App() {
               {/* Name Entry Form when player qualifies for Top 3 Hall of Fame */}
               {qualifiesForHallOfFame && !savedEntryId && (
                 <form
-                  onSubmit={handleSaveHallOfFame}
+                  onSubmit={(e) => void handleSaveHallOfFame(e)}
                   className="mt-4 border-b border-[#ECE3D3] pb-4 text-left"
                 >
                   <label
@@ -1028,43 +1598,55 @@ export default function App() {
                     className="block text-xs font-semibold text-[#2D6A4F]"
                   >
                     {isNewRecord
-                      ? 'New #1 Record! Enter your name for the Hall of Fame:'
-                      : 'Top 3 Record! Enter your name for the Hall of Fame:'}
+                      ? `New #1 ${currentMonthLabel} Record! Enter your nickname:`
+                      : `${currentMonthLabel} Top 3! Enter your nickname:`}
                   </label>
                   <div className="mt-2 flex items-center gap-2">
                     <input
                       ref={nameInputRef}
                       id="hall-of-fame-name"
                       type="text"
-                      maxLength={18}
+                      maxLength={24}
+                      disabled={isSubmittingScore}
                       value={playerName}
                       onChange={(e) => setPlayerName(e.target.value)}
-                      placeholder="Your name"
-                      className="min-h-[40px] min-w-0 flex-1 rounded-lg border border-[#D9CCB8] bg-[#FAF6EE] px-3 py-1.5 text-sm font-medium text-[#2D241E] placeholder-[#9C8B7B] focus:border-[#D95D39] focus:bg-[#FFFDF9] focus:outline-none"
+                      placeholder="Your nickname"
+                      className="min-h-[40px] min-w-0 flex-1 rounded-lg border border-[#D9CCB8] bg-[#FAF6EE] px-3 py-1.5 text-sm font-medium text-[#2D241E] placeholder-[#9C8B7B] focus:border-[#D95D39] focus:bg-[#FFFDF9] focus:outline-none disabled:opacity-60"
                     />
                     <button
                       type="submit"
-                      className="min-h-[40px] shrink-0 rounded-lg bg-[#2D6A4F] px-4 py-1.5 text-sm font-semibold text-white transition-colors duration-150 hover:bg-[#23543E] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2D6A4F] whitespace-nowrap cursor-pointer"
+                      disabled={isSubmittingScore}
+                      className="min-h-[40px] shrink-0 rounded-lg bg-[#2D6A4F] px-4 py-1.5 text-sm font-semibold text-white transition-colors duration-150 hover:bg-[#23543E] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2D6A4F] whitespace-nowrap cursor-pointer"
                     >
-                      Save
+                      {isSubmittingScore ? 'Saving...' : 'Save'}
                     </button>
                   </div>
                 </form>
               )}
 
-              {/* Top 3 Hall of Fame */}
+              {scoreSubmitNotice && (
+                <p className="mt-2.5 text-xs font-medium text-[#8C7A6B]">
+                  {scoreSubmitNotice}
+                </p>
+              )}
+
+              {/* Monthly Top 3 Hall of Fame */}
               <div className="mt-4 text-left">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6B5B4E]">
                     <Trophy className="h-3.5 w-3.5 text-[#D9822B]" />
                     <span>Hall of Fame</span>
+                    <span aria-hidden="true" className="text-[#D2C5B0]">
+                      ·
+                    </span>
+                    <span className="font-medium text-[#8C7A6B]">{currentMonthLabel}</span>
                   </span>
                   <span className="text-xs text-[#8C7A6B]">Top 3</span>
                 </div>
 
                 {hallOfFame.length === 0 ? (
                   <p className="py-1.5 text-center text-xs text-[#8C7A6B]">
-                    Save your name above to claim the first spot!
+                    Save your nickname above to claim the first spot!
                   </p>
                 ) : (
                   <ol className="divide-y divide-[#F1E9DA]">

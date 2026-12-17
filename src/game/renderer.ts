@@ -1,4 +1,4 @@
-import { Kitten, PawPrint, Point, SparkleParticle, ToyType } from './types';
+import { Cucumber, Kitten, PawPrint, Point, SparkleParticle, ToyType } from './types';
 
 function roundedRectPath(
   ctx: CanvasRenderingContext2D,
@@ -64,6 +64,89 @@ export function drawPlayMatBackground(
   ctx.setLineDash([8, 8]);
   roundedRectPath(ctx, inset, inset, width - inset * 2, height - inset * 2, 22);
   ctx.stroke();
+  ctx.restore();
+}
+
+export function drawCucumber(ctx: CanvasRenderingContext2D, cucumber: Cucumber) {
+  ctx.save();
+  ctx.translate(cucumber.x, cucumber.y);
+  ctx.rotate(cucumber.angle);
+
+  // Soft shadow on the rug
+  ctx.fillStyle = 'rgba(68, 50, 38, 0.15)';
+  ctx.beginPath();
+  ctx.ellipse(0, 6, 27, 9, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Slightly curved green cucumber silhouette
+  const bodyGrad = ctx.createLinearGradient(-26, -12, 26, 12);
+  bodyGrad.addColorStop(0, '#74C365');
+  bodyGrad.addColorStop(0.55, '#52A447');
+  bodyGrad.addColorStop(1, '#3A7D34');
+
+  ctx.fillStyle = bodyGrad;
+  ctx.strokeStyle = '#2B5B27';
+  ctx.lineWidth = 1.8;
+
+  ctx.beginPath();
+  ctx.moveTo(-24, 1);
+  ctx.bezierCurveTo(-24, -10, 24, -11, 25, 0);
+  ctx.bezierCurveTo(25, 10, -24, 11, -24, 1);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Clip interior for stripes and bumps
+  ctx.save();
+  ctx.clip();
+
+  // Darker green ridges
+  ctx.strokeStyle = 'rgba(38, 92, 34, 0.42)';
+  ctx.lineWidth = 1.5;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-20, -2);
+  ctx.quadraticCurveTo(0, -6, 20, -2);
+  ctx.moveTo(-18, 3);
+  ctx.quadraticCurveTo(0, 1, 19, 3);
+  ctx.stroke();
+
+  // Soft glossy highlight
+  ctx.strokeStyle = 'rgba(218, 247, 198, 0.5)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-16, -5.5);
+  ctx.quadraticCurveTo(0, -8, 14, -5.5);
+  ctx.stroke();
+
+  // Tiny cucumber bumps
+  ctx.fillStyle = 'rgba(38, 92, 34, 0.5)';
+  const bumps: [number, number][] = [
+    [-12, -1],
+    [-4, 4],
+    [5, -3],
+    [13, 2],
+    [0, 0.5],
+  ];
+  for (const [bx, by] of bumps) {
+    ctx.beginPath();
+    ctx.arc(bx, by, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Little stem nub on the right end
+  ctx.fillStyle = '#7C8E3E';
+  ctx.strokeStyle = '#4B5923';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(24, -1.5);
+  ctx.quadraticCurveTo(29, -3.5, 30, -0.5);
+  ctx.quadraticCurveTo(29, 2, 24, 1.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
   ctx.restore();
 }
 
@@ -577,16 +660,16 @@ export function drawKitten(
   ctx.restore(); // end head
   ctx.restore(); // end body flip/hop
 
-  // Cute floating "mew!" bubble on fresh spawn
+  // Cute floating bubble on fresh spawn or frantic chase
   if (kitten.meowBubbleTimer > 0) {
-    const t = kitten.meowBubbleTimer / 1.15;
+    const t = Math.min(1, kitten.meowBubbleTimer / 1.15);
     const floatY = -36 * scale - (1 - t) * 14;
     ctx.save();
     ctx.globalAlpha = Math.min(1, t * 2.2);
     ctx.font = '600 12px "Fredoka", system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillStyle = '#C95439';
-    ctx.fillText('mew!', 0, floatY);
+    ctx.fillText(kitten.bubbleText || 'mew!', 0, floatY);
     ctx.restore();
   }
 
